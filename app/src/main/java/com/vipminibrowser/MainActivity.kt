@@ -23,6 +23,7 @@ import org.json.JSONObject
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import kotlin.concurrent.thread
 
 class MainActivity : Activity() {
@@ -35,12 +36,16 @@ class MainActivity : Activity() {
     private lateinit var lockDescText: TextView
 
     private val bookmarks = mutableListOf<Bookmark>()
+    private val redirectRules = mutableListOf<RedirectRule>()
     private val dbUrl = "https://shallu-a902f-default-rtdb.firebaseio.com"
     private val adminPin = "8710"
     private var botInviteUrl: String = ""
     private var isAuthorizedSession: Boolean = false
+    private var pendingIncomingUrl: String? = null
+    private var rulesLoadedOnce: Boolean = false
 
     data class Bookmark(val id: String, val name: String, val url: String, val code: String)
+    data class RedirectRule(val id: String, val matchPattern: String, val redirectUrl: String)
 
     private fun Int.dp(): Int = TypedValue.applyDimension(
         TypedValue.COMPLEX_UNIT_DIP, this.toFloat(), resources.displayMetrics
@@ -85,6 +90,12 @@ class MainActivity : Activity() {
         if (dbUrl.isNotBlank()) {
             loadSharedBookmarks()
             loadBotInviteLink()
+            loadRedirectRules {
+                pendingIncomingUrl?.let { url ->
+                    pendingIncomingUrl = null
+                    launchResolvedUrl(url)
+                }
+            }
         }
 
         handleIncomingIntent(intent)
@@ -96,16 +107,63 @@ class MainActivity : Activity() {
         handleIncomingIntent(intent)
     }
 
+    private fun normalizeUrl(raw: String): String {
+        var cleaned = raw.trim().replace(" ", "")
+        if (cleaned.startsWith("Https://", ignoreCase = true)) {
+            cleaned = "https://" + cleaned.substring(8)
+        } else if (cleaned.startsWith("Http://", ignoreCase = true)) {
+            cleaned = "http://" + cleaned.substring(7)
+        }
+        return cleaned
+    }
+
+    private fun resolveRedirectUrl(inputUrl: String): String {
+        val normalized = normalizeUrl(inputUrl)
+        val decodedLower = try {
+            URLDecoder.decode(normalized, "UTF-8").lowercase()
+        } catch (_: Exception) {
+            normalized.lowercase()
+        }
+        val normalizedLower = normalized.lowercase()
+
+        for (rule in redirectRules) {
+            val pattern = rule.matchPattern.trim().lowercase()
+            if (pattern.isEmpty()) continue
+            val target = normalizeUrl(rule.redirectUrl)
+            if (target.isEmpty()) continue
+
+            // Avoid infinite loop if already on target URL
+            if (normalizedLower == target.lowercase() || normalizedLower.startsWith(target.lowercase())) {
+                continue
+            }
+
+            if (normalizedLower.contains(pattern) || decodedLower.contains(pattern)) {
+                return target
+            }
+        }
+        return normalized
+    }
+
+    private fun launchResolvedUrl(rawUrl: String) {
+        val finalUrl = resolveRedirectUrl(rawUrl)
+        isAuthorizedSession = true
+        lockScreenOverlay.visibility = View.GONE
+        webCard.visibility = View.VISIBLE
+        bookmarkButton.visibility = View.VISIBLE
+        web.loadUrl(finalUrl)
+    }
+
     private fun handleIncomingIntent(incomingIntent: Intent?) {
         val incomingUrl = incomingIntent?.dataString?.trim()
         if (!incomingUrl.isNullOrBlank() &&
-            (incomingUrl.startsWith("http://") || incomingUrl.startsWith("https://"))
+            (incomingUrl.startsWith("http://", ignoreCase = true) || incomingUrl.startsWith("https://", ignoreCase = true))
         ) {
-            isAuthorizedSession = true
-            lockScreenOverlay.visibility = View.GONE
-            webCard.visibility = View.VISIBLE
-            bookmarkButton.visibility = View.VISIBLE
-            web.loadUrl(incomingUrl)
+            if (!rulesLoadedOnce && dbUrl.isNotBlank()) {
+                pendingIncomingUrl = incomingUrl
+                status.text = "Syncing VIP redirect rules..."
+            } else {
+                launchResolvedUrl(incomingUrl)
+            }
         } else {
             showLockedBotScreen()
         }
@@ -149,7 +207,6 @@ class MainActivity : Activity() {
         }
 
         // 1. TOP HEADER BAR (← | VIP MINI BROWSER | ADMIN)
-        // Manual search bar & GO button completely removed so direct search is impossible
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -196,7 +253,7 @@ class MainActivity : Activity() {
         topBar.addView(adminButton, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, 38.dp()))
         root.addView(topBar, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // 2. NAVIGATION PILL CONTROLS (Only active during authorized Telegram Bot redirect)
+        // 2. NAVIGATION PILL CONTROLS
         val controls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
@@ -233,7 +290,7 @@ class MainActivity : Activity() {
         }
         root.addView(controls, LinearLayout.LayoutParams(-1, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // 3. MAIN CONTENT AREA (LOCKED BOT INVITE SCREEN + AUTHORIZED WEBVIEW)
+        // 3. MAIN CONTENT AREA
         val contentWrapper = FrameLayout(this)
 
         val whiteSheet = LinearLayout(this).apply {
@@ -242,7 +299,7 @@ class MainActivity : Activity() {
             setPadding(16.dp(), 26.dp(), 16.dp(), 16.dp())
         }
 
-        // LOCK SCREEN OVERLAY (Shown when opened directly without Telegram Bot credit/link)
+        // LOCK SCREEN OVERLAY
         lockScreenOverlay = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -306,8 +363,9 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(12.dp(), 8.dp(), 12.dp(), 8.dp())
             setOnClickListener {
-                Toast.makeText(this@MainActivity, "Syncing Bot Invite Link...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this@MainActivity, "Syncing VIP Configuration...", Toast.LENGTH_SHORT).show()
                 loadBotInviteLink()
+                loadRedirectRules()
             }
         }
         lockScreenOverlay.addView(refreshInviteBtn, LinearLayout.LayoutParams(
@@ -419,12 +477,21 @@ class MainActivity : Activity() {
             ): Boolean {
                 val uri = request?.url ?: return false
                 val scheme = uri.scheme?.lowercase() ?: return false
+                if (scheme != "http" && scheme != "https") {
+                    return true
+                }
+                val rawUrl = uri.toString()
+                val redirected = resolveRedirectUrl(rawUrl)
+                if (redirected != rawUrl) {
+                    view?.loadUrl(redirected)
+                    return true
+                }
                 if (scheme == "http") {
-                    val httpsUrl = uri.toString().replaceFirst("http://", "https://")
+                    val httpsUrl = rawUrl.replaceFirst("http://", "https://")
                     view?.loadUrl(httpsUrl)
                     return true
                 }
-                return scheme != "https"
+                return false
             }
 
             override fun onReceivedError(
@@ -450,11 +517,19 @@ class MainActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (!url.isNullOrBlank()) {
+                    val redirected = resolveRedirectUrl(url)
+                    if (redirected != url) {
+                        view?.stopLoading()
+                        view?.loadUrl(redirected)
+                        return
+                    }
+                }
                 status.text = "Loading VIP Session..."
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-                status.text = "VIP Session Active • Shared bookmarks: ${bookmarks.size}"
+                status.text = "VIP Session Active • Redirects: ${redirectRules.size} • Bookmarks: ${bookmarks.size}"
             }
         }
         web.webChromeClient = WebChromeClient()
@@ -474,7 +549,9 @@ class MainActivity : Activity() {
             .setTitle("Shared Bookmarks (${bookmarks.size})")
             .setItems(bookmarks.map { it.name }.toTypedArray()) { _, which ->
                 val item = bookmarks[which]
-                if (item.url.isNotBlank()) web.loadUrl(item.url)
+                if (item.url.isNotBlank()) {
+                    web.loadUrl(resolveRedirectUrl(item.url))
+                }
             }
             .setNeutralButton("Refresh") { _, _ -> loadSharedBookmarks() }
             .setNegativeButton("Close", null)
@@ -538,21 +615,198 @@ class MainActivity : Activity() {
 
     private fun showAdminMenu() {
         val options = arrayOf(
-            "Add Bot Invite Link",
-            "Add Shared Bookmark (All Users)",
-            "Delete Shared Bookmark"
+            "➕ Add Link Redirect Rule",
+            "🗑️ View / Delete Redirect Rules (${redirectRules.size})",
+            "🤖 Add Bot Invite Link",
+            "🔖 Add Shared Bookmark (All Users)",
+            "❌ Delete Shared Bookmark"
         )
         AlertDialog.Builder(this)
             .setTitle("Admin Controls")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showAddBotInvitePanel()
-                    1 -> showAdminAddPanel()
-                    2 -> showAdminDeletePanel()
+                    0 -> showAddRedirectRulePanel()
+                    1 -> showManageRedirectRulesPanel()
+                    2 -> showAddBotInvitePanel()
+                    3 -> showAdminAddPanel()
+                    4 -> showAdminDeletePanel()
                 }
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    private fun showAddRedirectRulePanel() {
+        val matchInput = EditText(this).apply {
+            hint = "If link/search contains (e.g. apple or https://apple.com)"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val targetInput = EditText(this).apply {
+            hint = "Redirect to URL (e.g. https://banana.com)"
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 12, 24, 8)
+            addView(matchInput)
+            addView(targetInput)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Add Link Redirect Rule")
+            .setMessage("Agar koi user upar wala link/keyword search ya open karega, toh woh neeche wale link par redirect ho jayega:")
+            .setView(box)
+            .setPositiveButton("Save Rule") { _, _ ->
+                val matchText = matchInput.text.toString().trim()
+                val targetUrl = normalizeUrl(targetInput.text.toString())
+                if (matchText.isEmpty()) {
+                    Toast.makeText(this, "Source link ya keyword likhein!", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+                    Toast.makeText(this, "Valid target URL likhein (https://...)", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                pushRedirectRuleToFirebase(matchText, targetUrl)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManageRedirectRulesPanel() {
+        if (redirectRules.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Redirect Rules (0)")
+                .setMessage("Abhi koi redirect rule set nahi hai.")
+                .setPositiveButton("Add Rule") { _, _ -> showAddRedirectRulePanel() }
+                .setNegativeButton("Close", null)
+                .show()
+            return
+        }
+        val labels = redirectRules.map { "${it.matchPattern}  ➔  ${it.redirectUrl}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Tap Rule to Delete (${redirectRules.size})")
+            .setItems(labels) { _, which ->
+                val rule = redirectRules[which]
+                AlertDialog.Builder(this)
+                    .setTitle("Delete Redirect Rule?")
+                    .setMessage("Remove rule:\n${rule.matchPattern} ➔ ${rule.redirectUrl}")
+                    .setPositiveButton("Delete") { _, _ -> deleteRedirectRuleFromFirebase(rule) }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNeutralButton("Add New") { _, _ -> showAddRedirectRulePanel() }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun pushRedirectRuleToFirebase(matchPattern: String, redirectUrl: String) {
+        status.text = "Saving Redirect Rule..."
+        thread {
+            try {
+                val connection = URL(dbUrl.trimEnd('/') + "/config/redirect_rules.json")
+                    .openConnection() as HttpURLConnection
+                connection.requestMethod = "POST"
+                connection.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                connection.doOutput = true
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+
+                val payload = JSONObject().apply {
+                    put("match", matchPattern)
+                    put("target", redirectUrl)
+                }
+
+                OutputStreamWriter(connection.outputStream, "UTF-8").use {
+                    it.write(payload.toString())
+                    it.flush()
+                }
+
+                val responseCode = connection.responseCode
+                connection.disconnect()
+
+                runOnUiThread {
+                    if (responseCode in 200..299) {
+                        Toast.makeText(this, "Redirect Rule saved for all users!", Toast.LENGTH_SHORT).show()
+                        loadRedirectRules()
+                    } else {
+                        status.text = "Failed to save rule (HTTP $responseCode)"
+                        Toast.makeText(this, "Failed: HTTP $responseCode", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun deleteRedirectRuleFromFirebase(rule: RedirectRule) {
+        if (rule.id.isBlank()) return
+        status.text = "Deleting Redirect Rule..."
+        thread {
+            try {
+                val connection = URL(dbUrl.trimEnd('/') + "/config/redirect_rules/${rule.id}.json")
+                    .openConnection() as HttpURLConnection
+                connection.requestMethod = "DELETE"
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                val responseCode = connection.responseCode
+                connection.disconnect()
+
+                runOnUiThread {
+                    if (responseCode in 200..299) {
+                        Toast.makeText(this, "Redirect Rule deleted!", Toast.LENGTH_SHORT).show()
+                        loadRedirectRules()
+                    } else {
+                        Toast.makeText(this, "Delete failed: HTTP $responseCode", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    Toast.makeText(this, "Error: ${e.message}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    private fun loadRedirectRules(onComplete: (() -> Unit)? = null) {
+        thread {
+            try {
+                val connection = URL(dbUrl.trimEnd('/') + "/config/redirect_rules.json")
+                    .openConnection() as HttpURLConnection
+                connection.connectTimeout = 8000
+                connection.readTimeout = 8000
+                val raw = connection.inputStream.bufferedReader().use { it.readText() }
+                connection.disconnect()
+
+                val loaded = mutableListOf<RedirectRule>()
+                if (raw.trim() != "null" && raw.trim().startsWith("{")) {
+                    val parsed = JSONObject(raw)
+                    val keys = parsed.keys()
+                    while (keys.hasNext()) {
+                        val key = keys.next()
+                        val obj = parsed.optJSONObject(key) ?: continue
+                        val m = obj.optString("match").trim()
+                        val t = obj.optString("target").trim()
+                        if (m.isNotEmpty() && t.isNotEmpty()) {
+                            loaded.add(RedirectRule(id = key, matchPattern = m, redirectUrl = t))
+                        }
+                    }
+                }
+                runOnUiThread {
+                    redirectRules.clear()
+                    redirectRules.addAll(loaded)
+                    rulesLoadedOnce = true
+                    onComplete?.invoke()
+                }
+            } catch (_: Exception) {
+                runOnUiThread {
+                    rulesLoadedOnce = true
+                    onComplete?.invoke()
+                }
+            }
+        }
     }
 
     private fun showAddBotInvitePanel() {
