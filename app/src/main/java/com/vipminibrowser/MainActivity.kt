@@ -839,6 +839,25 @@ class MainActivity : Activity() {
         view.evaluateJavascript(js, null)
     }
 
+    private fun showWebLoadError(view: WebView?, url: String, message: String) {
+        if (view == null || view != currentWebView()) return
+        val safeMessage = message.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("\"", "&quot;")
+        val safeUrl = url.replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace("\"", "&quot;")
+        val html = """
+            <!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+            <style>body{margin:0;padding:28px;background:#fff;color:#172033;font-family:Arial,sans-serif}
+            .card{max-width:520px;margin:12vh auto;padding:24px;border-radius:18px;background:#f3f5f9}
+            h2{margin-top:0;color:#b45309}p{line-height:1.5;word-break:break-word}.url{font-size:12px;color:#64748b}</style>
+            </head><body><div class="card"><h2>Page couldn't load</h2>
+            <p>$safeMessage</p><p class="url">$safeUrl</p>
+            <p>Please check your internet connection, then use Reload.</p></div></body></html>
+        """.trimIndent()
+        view.loadDataWithBaseURL(url, html, "text/html", "UTF-8", null)
+        status.text = "Page load failed • Check connection or URL"
+    }
+
     private fun configureWebViewInstance(wv: WebView, session: TabSession) {
         wv.settings.javaScriptEnabled = true
         wv.settings.domStorageEnabled = true
@@ -876,11 +895,8 @@ class MainActivity : Activity() {
                     view?.loadUrl(redirected)
                     return true
                 }
-                if (scheme == "http") {
-                    val httpsUrl = rawUrl.replaceFirst("http://", "https://")
-                    view?.loadUrl(httpsUrl)
-                    return true
-                }
+                // Keep the original scheme. Some Telegram-provided links and
+                // legacy sites do not support HTTPS upgrades.
                 return false
             }
 
@@ -890,20 +906,44 @@ class MainActivity : Activity() {
                 error: WebResourceError?
             ) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
-                    val failedUrl = request.url.toString()
-                    if (failedUrl.startsWith("http://")) {
-                        view?.loadUrl(failedUrl.replaceFirst("http://", "https://"))
-                    }
+                    val description = error?.description?.toString() ?: "Page could not be loaded"
+                    showWebLoadError(view, request.url.toString(), description)
                 }
             }
 
             @Suppress("DEPRECATION")
+            override fun onReceivedError(
+                view: WebView?,
+                errorCode: Int,
+                description: String?,
+                failingUrl: String?
+            ) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                    showWebLoadError(view, failingUrl ?: session.currentUrl,
+                        description ?: "Network error ($errorCode)")
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && request?.isForMainFrame == true) {
+                    showWebLoadError(view, request.url.toString(),
+                        "Website returned HTTP ${errorResponse?.statusCode ?: "error"}")
+                }
+            }
+
             override fun onReceivedSslError(
                 view: WebView?,
                 handler: SslErrorHandler?,
                 error: SslError?
             ) {
-                handler?.proceed()
+                // Never bypass certificate errors. Show a useful message instead.
+                handler?.cancel()
+                showWebLoadError(view, error?.url ?: session.currentUrl,
+                    "Secure connection failed. Check the website certificate or try again later.")
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
